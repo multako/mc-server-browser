@@ -1,10 +1,19 @@
 package dev.serverbrowser;
 
+import com.google.common.collect.ImmutableList;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.TabButton;
+import net.minecraft.client.gui.components.tabs.MenuTabBar;
+import net.minecraft.client.gui.components.tabs.Tab;
+import net.minecraft.client.gui.components.tabs.TabManager;
+import net.minecraft.client.gui.layouts.FrameLayout;
+import net.minecraft.client.gui.layouts.Layout;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.ConnectScreen;
@@ -21,7 +30,6 @@ import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.server.LanServer;
 import net.minecraft.client.server.LanServerDetection;
-import net.minecraft.resources.Identifier;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.network.EventLoopGroupHolder;
 import net.minecraft.util.FormattedCharSequence;
@@ -36,6 +44,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 public class ServerBrowserScreen extends Screen {
     private static final int WHITE = 0xFFFFFFFF, GRAY = 0xFFA0A0A0, DARK = 0xFF707070;
@@ -48,7 +57,7 @@ public class ServerBrowserScreen extends Screen {
         return t;
     });
 
-    private enum Tab { ALL, RECENTS, FAVORITES, LAN }
+    private enum Category { ALL, RECENTS, FAVORITES, LAN }
     private enum Sort { NAME, MOTD, PLAYERS, PING, VERSION }
 
     /** One row. "info" is a throwaway copy used for status; "saved" is the real list entry, if any. */
@@ -71,12 +80,16 @@ public class ServerBrowserScreen extends Screen {
     private List<LanServer> lanServers = new ArrayList<>();
     private volatile int generation;
 
-    private Tab tab = Tab.ALL;
+    private Category category = Category.ALL;
     private Sort sort = Sort.PLAYERS;
     private boolean descending = true;
     private boolean hideFull, hideEmpty, sameVersion;
     private String query = "";
     private Entry selected;
+    private BrowserTabBar tabBar;
+    private final TabManager tabManager = new TabManager(this::addRenderableWidget, this::removeWidget,
+            this::onTabSelected, t -> {
+    });
     private int scroll;
 
     private EditBox search;
@@ -109,17 +122,17 @@ public class ServerBrowserScreen extends Screen {
         tableBottom = height - 18;
         boolean compact = listW < 320;
 
-        // Tabs across the top, like the Create World screen
-        String[] tabNames = {"All", "Recents", "Favorites", "LAN"};
-        int tabW = Math.min(130, (width - 12) / tabNames.length);
-        int tabX = (width - tabW * tabNames.length) / 2;
-        for (Tab t : Tab.values()) {
-            addRenderableWidget(new TabButton(tabX + tabW * t.ordinal(), 0, tabW, tabNames[t.ordinal()], t == tab, b -> {
-                tab = t;
-                scroll = 0;
-                rebuildWidgets();
-            }));
+        // The same tab bar vanilla uses on the singleplayer screens
+        ImmutableList.Builder<Tab> tabs = ImmutableList.builder();
+        ImmutableList.Builder<TabButton> tabButtons = ImmutableList.builder();
+        for (Category c : Category.values()) {
+            BrowserTab t = new BrowserTab(c);
+            tabs.add(t);
+            tabButtons.add(new MenuTabBar.MenuTabButton(tabManager, t, 0, TAB_H));
         }
+        tabBar = addRenderableWidget(new BrowserTabBar(width, tabManager, tabButtons.build(), tabs.build()));
+        tabBar.selectTab(category.ordinal(), false);
+        tabBar.arrangeElements(width);
 
         // Filters: beside the status text, or on their own row when space is tight
         String[] filters = {box(hideFull, "Hide Full"), box(hideEmpty, "Hide Empty"), box(sameVersion, "My Ver")};
@@ -207,26 +220,55 @@ public class ServerBrowserScreen extends Screen {
         }
     }
 
-    /** A button drawn with vanilla's tab sprites. */
-    private final class TabButton extends Button {
-        private final boolean current;
+    private void onTabSelected(Tab selectedTab) {
+        Category next = ((BrowserTab) selectedTab).category;
+        if (next != category) {
+            category = next;
+            scroll = 0;
+        }
+    }
 
-        private TabButton(int x, int y, int w, String label, boolean isSelected, Button.OnPress action) {
-            super(x, y, w, TAB_H, Component.literal(label), action, Button.DEFAULT_NARRATION);
-            this.current = isSelected;
+    private static final class BrowserTabBar extends MenuTabBar {
+        private BrowserTabBar(int width, TabManager manager, ImmutableList<TabButton> buttons, ImmutableList<Tab> tabs) {
+            super(0, 0, width, TAB_H, manager, buttons, tabs);
+        }
+    }
+
+    /** The tabs only filter the list, so they hold no widgets of their own. */
+    private static final class BrowserTab implements Tab {
+        private final Category category;
+        private final FrameLayout layout = new FrameLayout();
+
+        private BrowserTab(Category category) {
+            this.category = category;
         }
 
         @Override
-        protected void extractContents(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta) {
-            String sprite = "widget/tab" + (current ? "_selected" : "") + (isHoveredOrFocused() ? "_highlighted" : "");
-            context.blitSprite(RenderPipelines.GUI_TEXTURED, Identifier.withDefaultNamespace(sprite),
-                    getX(), getY(), getWidth(), getHeight());
-            int centerX = getX() + getWidth() / 2;
-            context.centeredText(font, getMessage(), centerX, getY() + (current ? 7 : 9), WHITE);
-            if (current) {
-                int half = font.width(getMessage()) / 2;
-                context.fill(centerX - half, getY() + TAB_H - 4, centerX + half, getY() + TAB_H - 3, WHITE);
-            }
+        public Component getTabTitle() {
+            return Component.literal(switch (category) {
+                case ALL -> "All";
+                case RECENTS -> "Recents";
+                case FAVORITES -> "Favorites";
+                case LAN -> "LAN";
+            });
+        }
+
+        @Override
+        public Component getTabExtraNarration() {
+            return Component.empty();
+        }
+
+        @Override
+        public void visitChildren(Consumer<AbstractWidget> consumer) {
+        }
+
+        @Override
+        public void doLayout(ScreenRectangle area) {
+        }
+
+        @Override
+        public Layout getLayout() {
+            return layout;
         }
     }
 
@@ -344,10 +386,10 @@ public class ServerBrowserScreen extends Screen {
         List<Entry> out = new ArrayList<>();
         for (Entry e : entries) {
             String address = e.info.ip;
-            if (tab == Tab.ALL && e.recentOnly) continue;
-            if (tab == Tab.FAVORITES && !data.favorites.contains(address)) continue;
-            if (tab == Tab.RECENTS && data.recents.stream().noneMatch(r -> r.address().equals(address))) continue;
-            if (tab == Tab.LAN && !e.lan) continue;
+            if (category == Category.ALL && e.recentOnly) continue;
+            if (category == Category.FAVORITES && !data.favorites.contains(address)) continue;
+            if (category == Category.RECENTS && data.recents.stream().noneMatch(r -> r.address().equals(address))) continue;
+            if (category == Category.LAN && !e.lan) continue;
             if (hideFull && online(e) && e.info.players.online() >= e.info.players.max()) continue;
             if (hideEmpty && playerCount(e) <= 0) continue;
             if (sameVersion && (!online(e) || otherVersion(e))) continue;
@@ -455,9 +497,10 @@ public class ServerBrowserScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
+        if (tabBar.keyPressed(event)) return true;
         boolean typing = search != null && search.isFocused();
         if (event.key() == InputConstants.KEY_RETURN || event.key() == InputConstants.KEY_NUMPADENTER) {
-            if (getFocused() == null || typing) {
+            if (getFocused() == null || getFocused() == tabBar || typing) {
                 join();
                 return true;
             }
@@ -518,8 +561,6 @@ public class ServerBrowserScreen extends Screen {
         }
 
         // Vanilla draws the menu background before this. Panels go first, widgets on top.
-        context.fill(0, 0, width, TAB_H, 0xFF000000);
-        context.fill(0, TAB_H - 1, width, TAB_H, 0xFF808080);
         drawHeading(context, list);
         drawTable(context, list, mouseX, mouseY);
         drawPanel(context);
@@ -573,10 +614,9 @@ public class ServerBrowserScreen extends Screen {
             int y = rowsTop() + i * ROW;
             boolean hovered = mouseX >= listX && mouseX < right && mouseY >= y && mouseY < y + ROW;
             if (e == selected) {
-                context.fill(listX, y, right, y + ROW, 0xFF808080);
-                context.fill(listX + 1, y + 1, right - 1, y + ROW - 1, 0xFF000000);
+                context.fill(listX, y, right, y + ROW, 0x60FFFFFF);
             } else if (hovered) {
-                context.fill(listX, y, right, y + ROW, 0x30FFFFFF);
+                context.fill(listX, y, right, y + ROW, 0x28FFFFFF);
             }
             int ty = y + 5;
             boolean fav = data.favorites.contains(e.info.ip);
@@ -595,15 +635,8 @@ public class ServerBrowserScreen extends Screen {
             if (showVersion) text(context, version(e), colX[4], ty, right - colX[4] - 4, otherVersion(e) ? RED : GRAY);
         }
 
-        // Column dividers
-        int linesBottom = rowsTop() + Math.max(0, rows) * ROW;
-        for (int i = 1; i < 5; i++) {
-            if ((i == 1 && !showMotd) || (i == 4 && !showVersion)) continue;
-            context.fill(colX[i] - 5, tableTop, colX[i] - 4, linesBottom, 0xFF808080);
-        }
-
         if (list.isEmpty()) {
-            String empty = tab == Tab.LAN ? "Scanning for LAN games..." : "No servers found";
+            String empty = category == Category.LAN ? "Scanning for LAN games..." : "No servers found";
             context.centeredText(font, empty, listX + listW / 2, rowsTop() + 12, GRAY);
         }
 
@@ -687,7 +720,7 @@ public class ServerBrowserScreen extends Screen {
 
         y += 4;
         if (!online(e) || y + 23 > limit) return;
-        context.fill(x, y, right - 6, y + 1, 0xFFFFFFFF);
+        context.fill(x, y, right - 6, y + 1, 0x40FFFFFF);
         y += 5;
         context.text(font, "PLAYERS", x, y, WHITE);
         y += 12;
