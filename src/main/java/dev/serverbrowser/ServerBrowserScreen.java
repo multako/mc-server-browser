@@ -2,6 +2,7 @@ package dev.serverbrowser;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
@@ -20,8 +21,10 @@ import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.server.LanServer;
 import net.minecraft.client.server.LanServerDetection;
+import net.minecraft.resources.Identifier;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.network.EventLoopGroupHolder;
+import net.minecraft.util.FormattedCharSequence;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
@@ -37,7 +40,7 @@ import java.util.concurrent.Executors;
 public class ServerBrowserScreen extends Screen {
     private static final int WHITE = 0xFFFFFFFF, GRAY = 0xFFA0A0A0, DARK = 0xFF707070;
     private static final int YELLOW = 0xFFFFFF55, RED = 0xFFFF5555, GOLD = 0xFFFFAA00;
-    private static final int ROW = 18, MARGIN = 6;
+    private static final int ROW = 18, TAB_H = 24;
 
     private static final ExecutorService PINGERS = Executors.newFixedThreadPool(5, r -> {
         Thread t = new Thread(r, "serverbrowser-ping");
@@ -45,8 +48,7 @@ public class ServerBrowserScreen extends Screen {
         return t;
     });
 
-    private enum Tab { ALL, FAVORITES, RECENTS }
-    private enum Source { ANY, SAVED, LAN }
+    private enum Tab { ALL, RECENTS, FAVORITES, LAN }
     private enum Sort { NAME, MOTD, PLAYERS, PING, VERSION }
 
     /** One row. "info" is a throwaway copy used for status; "saved" is the real list entry, if any. */
@@ -70,7 +72,6 @@ public class ServerBrowserScreen extends Screen {
     private volatile int generation;
 
     private Tab tab = Tab.ALL;
-    private Source source = Source.ANY;
     private Sort sort = Sort.PLAYERS;
     private boolean descending = true;
     private boolean hideFull, hideEmpty, sameVersion;
@@ -82,8 +83,10 @@ public class ServerBrowserScreen extends Screen {
     private Button joinButton, favoriteButton;
 
     // Layout, recalculated in init()
-    private int listX, listW, panelX, panelW, tableTop, tableBottom, bottom;
-    private int[] colX = new int[5];
+    private int listX, listW, panelX, panelW, panelTop, tableTop, tableBottom;
+    private int titleY, statusY, statusW;
+    private float titleScale;
+    private final int[] colX = new int[5];
     private boolean showMotd, showVersion;
 
     public ServerBrowserScreen(Screen parent) {
@@ -95,28 +98,50 @@ public class ServerBrowserScreen extends Screen {
 
     @Override
     protected void init() {
-        panelW = Math.max(120, Math.min(200, width * 30 / 100));
-        panelX = width - MARGIN - panelW;
-        listX = MARGIN;
-        listW = panelX - MARGIN - listX;
-        bottom = height - 16;
+        int margin = width >= 640 ? width / 28 : 6;
+        titleScale = height >= 300 ? 2f : 1.5f;
+        titleY = TAB_H + 8;
+        statusY = titleY + (int) (9 * titleScale) + 6;
+        panelW = Math.max(120, Math.min(240, width * 27 / 100));
+        panelX = width - margin - panelW;
+        listX = margin;
+        listW = panelX - 8 - listX;
+        tableBottom = height - 18;
+        boolean compact = listW < 320;
 
-        // Top right
-        button(width - MARGIN - 50, 6, 50, "Back", b -> onClose());
-        button(width - MARGIN - 50 - 4 - 70, 6, 70, "Add Server", b -> addServer());
+        // Tabs across the top, like the Create World screen
+        String[] tabNames = {"All", "Recents", "Favorites", "LAN"};
+        int tabW = Math.min(130, (width - 12) / tabNames.length);
+        int tabX = (width - tabW * tabNames.length) / 2;
+        for (Tab t : Tab.values()) {
+            addRenderableWidget(new TabButton(tabX + tabW * t.ordinal(), 0, tabW, tabNames[t.ordinal()], t == tab, b -> {
+                tab = t;
+                scroll = 0;
+                rebuildWidgets();
+            }));
+        }
 
-        // Row 2: tabs, search, then direct connect and refresh above the panel
-        BrowserData data = BrowserData.get();
-        String[] tabNames = {"All", "Favorites " + data.favorites.size(), "Recents " + data.recents.size()};
-        boolean narrow = listW < 260;
-        int x = buttonRow(listX, 30, narrow ? listW : listW - 70, tabNames, tab.ordinal(), i -> {
-            tab = Tab.values()[i];
+        // Filters: beside the status text, or on their own row when space is tight
+        String[] filters = {box(hideFull, "Hide Full"), box(hideEmpty, "Hide Empty"), box(sameVersion, "My Ver")};
+        int filterY = compact ? statusY + 22 : statusY - 2;
+        int filtersW = rowWidth(filters);
+        int filterX = compact ? listX : listX + listW - filtersW;
+        statusW = compact ? listW : filterX - listX - 4;
+        buttonRow(filterX, filterY, compact ? listW : filtersW, filters, i -> {
+            if (i == 0) hideFull = !hideFull;
+            else if (i == 1) hideEmpty = !hideEmpty;
+            else sameVersion = !sameVersion;
             scroll = 0;
             rebuildWidgets();
         });
-        int searchX = narrow ? listX : x + 2;
-        int searchY = narrow ? 52 : 30;
-        search = new EditBox(font, searchX + 1, searchY + 1, listX + listW - searchX - 2, 18, Component.literal("Search"));
+
+        // Search, then Add Server / Direct Connection / Refresh
+        String[] actions = {"Add Server", "Direct Connection", "Refresh"};
+        int searchY = filterY + 24;
+        int actionsW = Math.min(rowWidth(actions), listW);
+        int actionsY = compact ? searchY + 24 : searchY;
+        int searchW = compact ? listW : listW - actionsW - 4;
+        search = new EditBox(font, listX + 1, searchY + 1, searchW - 2, 18, Component.literal("Search"));
         search.setMaxLength(100);
         search.setValue(query);
         search.setHint(Component.literal("Search servers..."));
@@ -125,78 +150,84 @@ public class ServerBrowserScreen extends Screen {
             scroll = 0;
         });
         addRenderableWidget(search);
-
-        int half = (panelW - 4) / 2;
-        button(panelX, 30, half, "Direct", b -> directConnect());
-        button(panelX + half + 4, 30, panelW - half - 4, "Refresh", b -> refresh());
-
-        // Row 3: source and filter toggles
-        int chipY = narrow ? 74 : 52;
-        String[] chips = {
-                mark(source == Source.ANY, "Any"), mark(source == Source.SAVED, "Saved"), mark(source == Source.LAN, "LAN"),
-                box(hideFull, "Full"), box(hideEmpty, "Empty"), box(sameVersion, "My Ver")};
-        buttonRow(listX, chipY, listW, chips, -1, i -> {
-            if (i < 3) source = Source.values()[i];
-            else if (i == 3) hideFull = !hideFull;
-            else if (i == 4) hideEmpty = !hideEmpty;
-            else sameVersion = !sameVersion;
-            scroll = 0;
-            rebuildWidgets();
+        buttonRow(listX + listW - actionsW, actionsY, actionsW, actions, i -> {
+            if (i == 0) addServer();
+            else if (i == 1) directConnect();
+            else refresh();
         });
 
-        tableTop = chipY + 24;
-        tableBottom = bottom - 2;
+        tableTop = actionsY + 24;
+        panelTop = compact ? titleY : filterY;
 
-        // Columns: name, motd, players, ping, version
-        showMotd = listW >= 380;
-        showVersion = listW >= 280;
-        int versionW = showVersion ? 52 : 0, pingW = 40, playersW = 48;
+        // Columns: name, description, players, ping, version
+        showMotd = listW >= 320;
+        showVersion = listW >= 260;
+        int versionW = showVersion ? Math.max(52, Math.min(130, listW / 5)) : 0;
         colX[4] = listX + listW - versionW;
-        colX[3] = colX[4] - pingW;
-        colX[2] = colX[3] - playersW;
+        colX[3] = colX[4] - 44;
+        colX[2] = colX[3] - 48;
         colX[0] = listX + 18;
-        colX[1] = showMotd ? colX[0] + (colX[2] - colX[0]) / 2 : colX[2];
+        colX[1] = showMotd ? listX + Math.max(90, listW * 26 / 100) : colX[2];
 
-        favoriteButton = button(panelX + panelW - 22, tableTop + 14, 20, "\u2606", b -> {
+        favoriteButton = button(panelX + panelW - 24, panelTop + 4, 20, "\u2606", b -> {
             if (selected != null) {
                 BrowserData.get().toggleFavorite(selected.info.ip);
                 rebuildWidgets();
             }
         });
-        joinButton = button(panelX + 4, tableBottom - 24, panelW - 8, "Join Server", b -> join());
+        joinButton = button(panelX + 6, tableBottom - 26, panelW - 12, "Join Server", b -> join());
 
         if (serverList == null) refresh();
         else resumePings();
         startLan();
     }
 
-    private static String mark(boolean on, String s) {
-        return on ? "\u00a7e" + s : s;
-    }
-
-    private static String box(boolean hiding, String s) {
-        // "Full" and "Empty" hide those servers; "My Ver" shows only your version.
-        String label = s.equals("My Ver") ? s : "Hide " + s;
-        return hiding ? "\u00a7e\u2611 " + label : "\u2610 " + label;
+    private static String box(boolean on, String label) {
+        return on ? "\u00a7e\u2611 " + label : "\u2610 " + label;
     }
 
     private Button button(int x, int y, int w, String label, Button.OnPress action) {
         return addRenderableWidget(Button.builder(Component.literal(label), action).bounds(x, y, w, 20).build());
     }
 
-    /** Lays buttons out left to right, shrinking them to fit. Returns the x after the last one. */
-    private int buttonRow(int x, int y, int maxW, String[] labels, int active, java.util.function.IntConsumer onPress) {
-        int[] w = new int[labels.length];
-        for (int i = 0; i < labels.length; i++) w[i] = font.width(labels[i]) + 10;
-        int total = Arrays.stream(w).sum() + 2 * (labels.length - 1);
-        double scale = Math.min(1.0, (double) maxW / total);
+    private int rowWidth(String[] labels) {
+        int total = 4 * (labels.length - 1);
+        for (String label : labels) total += font.width(label) + 12;
+        return total;
+    }
+
+    /** Lays buttons out left to right, shrinking them if they don't fit. */
+    private void buttonRow(int x, int y, int maxW, String[] labels, java.util.function.IntConsumer onPress) {
+        double scale = Math.min(1.0, (double) maxW / rowWidth(labels));
         for (int i = 0; i < labels.length; i++) {
             int index = i;
-            int bw = (int) (w[i] * scale);
-            button(x, y, bw, i == active ? "\u00a7e" + labels[i] : labels[i], b -> onPress.accept(index));
-            x += bw + 2;
+            int w = (int) ((font.width(labels[i]) + 12) * scale);
+            button(x, y, w, labels[i], b -> onPress.accept(index));
+            x += w + (int) (4 * scale);
         }
-        return x;
+    }
+
+    /** A button drawn with vanilla's tab sprites. */
+    private final class TabButton extends Button {
+        private final boolean current;
+
+        private TabButton(int x, int y, int w, String label, boolean isSelected, Button.OnPress action) {
+            super(x, y, w, TAB_H, Component.literal(label), action, Button.DEFAULT_NARRATION);
+            this.current = isSelected;
+        }
+
+        @Override
+        protected void extractContents(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta) {
+            String sprite = "widget/tab" + (current ? "_selected" : "") + (isHoveredOrFocused() ? "_highlighted" : "");
+            context.blitSprite(RenderPipelines.GUI_TEXTURED, Identifier.withDefaultNamespace(sprite),
+                    getX(), getY(), getWidth(), getHeight());
+            int centerX = getX() + getWidth() / 2;
+            context.centeredText(font, getMessage(), centerX, getY() + (current ? 7 : 9), WHITE);
+            if (current) {
+                int half = font.width(getMessage()) / 2;
+                context.fill(centerX - half, getY() + TAB_H - 4, centerX + half, getY() + TAB_H - 3, WHITE);
+            }
+        }
     }
 
     private void startLan() {
@@ -300,7 +331,7 @@ public class ServerBrowserScreen extends Screen {
     private static String motd(Entry e) {
         if (failed(e)) return "Can't connect";
         if (!online(e)) return "Pinging...";
-        return e.info.motd.getString().replace('\n', ' ').trim();
+        return ChatFormatting.stripFormatting(e.info.motd.getString()).replace('\n', ' ').trim();
     }
 
     private static String version(Entry e) {
@@ -316,8 +347,7 @@ public class ServerBrowserScreen extends Screen {
             if (tab == Tab.ALL && e.recentOnly) continue;
             if (tab == Tab.FAVORITES && !data.favorites.contains(address)) continue;
             if (tab == Tab.RECENTS && data.recents.stream().noneMatch(r -> r.address().equals(address))) continue;
-            if (source == Source.SAVED && e.saved == null) continue;
-            if (source == Source.LAN && !e.lan) continue;
+            if (tab == Tab.LAN && !e.lan) continue;
             if (hideFull && online(e) && e.info.players.online() >= e.info.players.max()) continue;
             if (hideEmpty && playerCount(e) <= 0) continue;
             if (sameVersion && (!online(e) || otherVersion(e))) continue;
@@ -369,7 +399,7 @@ public class ServerBrowserScreen extends Screen {
     // ---------------------------------------------------------------- input
 
     private int rowsTop() {
-        return tableTop + 28;
+        return tableTop + 16;
     }
 
     private int visibleRows() {
@@ -383,7 +413,7 @@ public class ServerBrowserScreen extends Screen {
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT || mouseX < listX || mouseX >= listX + listW) return false;
 
         // Column headers sort
-        if (mouseY >= tableTop + 14 && mouseY < rowsTop()) {
+        if (mouseY >= tableTop && mouseY < rowsTop()) {
             Sort clicked = Sort.NAME;
             if (showVersion && mouseX >= colX[4]) clicked = Sort.VERSION;
             else if (mouseX >= colX[3]) clicked = Sort.PING;
@@ -487,19 +517,33 @@ public class ServerBrowserScreen extends Screen {
                     BrowserData.get().favorites.contains(selected.info.ip) ? "\u00a7e\u2605" : "\u2606"));
         }
 
-        // Vanilla draws the menu background before this. Panels go first, buttons on top.
-        drawTitle(context);
+        // Vanilla draws the menu background before this. Panels go first, widgets on top.
+        context.fill(0, 0, width, TAB_H, 0xFF000000);
+        context.fill(0, TAB_H - 1, width, TAB_H, 0xFF808080);
+        drawHeading(context, list);
         drawTable(context, list, mouseX, mouseY);
         drawPanel(context);
         drawFooter(context);
         super.extractRenderState(context, mouseX, mouseY, delta);
     }
 
-    private void drawTitle(GuiGraphicsExtractor context) {
+    private void drawHeading(GuiGraphicsExtractor context, List<Entry> list) {
         context.pose().pushMatrix();
-        context.pose().scale(1.5f, 1.5f);
-        context.text(font, "SERVER BROWSER", 6, 7, WHITE);
+        context.pose().scale(titleScale, titleScale);
+        context.text(font, "Server Browser", (int) (listX / titleScale), (int) (titleY / titleScale), WHITE);
         context.pose().popMatrix();
+
+        // Recomputed every frame, so it counts up as replies arrive
+        long done = entries.stream().filter(e -> online(e) || failed(e)).count();
+        String count = done + "/" + entries.size();
+        String status = count + " servers fetched";
+        if (done < entries.size()) {
+            status = "Fetching servers... " + count;
+            if (font.width(status) > statusW) status = "Fetching... " + count;
+        }
+        text(context, status, listX, statusY, statusW, WHITE);
+        int players = list.stream().mapToInt(e -> Math.max(0, playerCount(e))).sum();
+        text(context, players + " players online", listX, statusY + 10, statusW, GRAY);
     }
 
     private void text(GuiGraphicsExtractor context, String s, int x, int y, int maxW, int color) {
@@ -512,43 +556,55 @@ public class ServerBrowserScreen extends Screen {
 
     private void drawTable(GuiGraphicsExtractor context, List<Entry> list, int mouseX, int mouseY) {
         int right = listX + listW;
-        context.fill(listX, tableTop, right, tableBottom, 0xA0000000);
+        context.fill(listX, tableTop, right, tableBottom, 0x90000000);
+        context.fill(listX, tableTop, right, tableTop + 14, 0xFF303030);
 
-        int players = list.stream().mapToInt(e -> Math.max(0, playerCount(e))).sum();
-        text(context, list.size() + " servers - " + players + " players online", listX + 4, tableTop + 3, listW - 8, GRAY);
-        context.fill(listX, tableTop + 13, right, tableTop + 14, 0xFF808080);
-
-        int headY = tableTop + 17;
-        header(context, "Server", Sort.NAME, colX[0], headY);
+        int headY = tableTop + 3;
+        header(context, "\u2605 Server", Sort.NAME, listX + 6, headY);
         if (showMotd) header(context, "Description", Sort.MOTD, colX[1], headY);
         header(context, "Players", Sort.PLAYERS, colX[2], headY);
         header(context, "Ping", Sort.PING, colX[3], headY);
         if (showVersion) header(context, "Version", Sort.VERSION, colX[4], headY);
 
         BrowserData data = BrowserData.get();
-        for (int i = 0; i < visibleRows() && scroll + i < list.size(); i++) {
+        int rows = Math.min(visibleRows(), list.size() - scroll);
+        for (int i = 0; i < rows; i++) {
             Entry e = list.get(scroll + i);
             int y = rowsTop() + i * ROW;
+            boolean hovered = mouseX >= listX && mouseX < right && mouseY >= y && mouseY < y + ROW;
             if (e == selected) {
-                context.fill(listX, y, right, y + ROW, 0xFF000000);
-                context.fill(listX, y, right, y + 1, 0xFF808080);
-                context.fill(listX, y + ROW - 1, right, y + ROW, 0xFF808080);
-            } else if (mouseX >= listX && mouseX < right && mouseY >= y && mouseY < y + ROW) {
+                context.fill(listX, y, right, y + ROW, 0xFF808080);
+                context.fill(listX + 1, y + 1, right - 1, y + ROW - 1, 0xFF000000);
+            } else if (hovered) {
                 context.fill(listX, y, right, y + ROW, 0x30FFFFFF);
             }
             int ty = y + 5;
             boolean fav = data.favorites.contains(e.info.ip);
-            context.text(font, fav ? "\u2605" : "\u2606", listX + 6, ty, fav ? YELLOW : DARK);
-            text(context, e.info.name, colX[0], ty, colX[1] - colX[0] - 4, WHITE);
-            if (showMotd) text(context, motd(e), colX[1], ty, colX[2] - colX[1] - 4, failed(e) ? RED : GRAY);
+            if (fav || hovered) {
+                context.text(font, fav ? "\u2605" : "\u2606", listX + 6, ty, fav ? YELLOW : GRAY);
+            }
+            text(context, e.info.name, colX[0], ty, colX[1] - colX[0] - 8, WHITE);
+            if (showMotd) {
+                // First line of the MOTD, keeping the server's own colors
+                List<FormattedCharSequence> lines = motdLines(e, colX[2] - colX[1] - 8);
+                if (!lines.isEmpty()) context.text(font, lines.get(0), colX[1], ty, failed(e) ? RED : WHITE);
+            }
             String count = online(e) ? e.info.players.online() + "/" + e.info.players.max() : "-";
-            text(context, count, colX[2], ty, colX[3] - colX[2] - 2, GRAY);
+            text(context, count, colX[2], ty, colX[3] - colX[2] - 6, GRAY);
             drawPing(context, e, colX[3], ty);
-            if (showVersion) text(context, version(e), colX[4], ty, right - colX[4] - 2, otherVersion(e) ? RED : GRAY);
+            if (showVersion) text(context, version(e), colX[4], ty, right - colX[4] - 4, otherVersion(e) ? RED : GRAY);
+        }
+
+        // Column dividers
+        int linesBottom = rowsTop() + Math.max(0, rows) * ROW;
+        for (int i = 1; i < 5; i++) {
+            if ((i == 1 && !showMotd) || (i == 4 && !showVersion)) continue;
+            context.fill(colX[i] - 5, tableTop, colX[i] - 4, linesBottom, 0xFF808080);
         }
 
         if (list.isEmpty()) {
-            context.centeredText(font, "No servers found", listX + listW / 2, rowsTop() + 12, GRAY);
+            String empty = tab == Tab.LAN ? "Scanning for LAN games..." : "No servers found";
+            context.centeredText(font, empty, listX + listW / 2, rowsTop() + 12, GRAY);
         }
 
         // Scrollbar
@@ -561,9 +617,14 @@ public class ServerBrowserScreen extends Screen {
         }
     }
 
+    private List<FormattedCharSequence> motdLines(Entry e, int w) {
+        Component motd = online(e) ? e.info.motd : Component.literal(motd(e));
+        return font.split(motd, Math.max(10, w));
+    }
+
     private void header(GuiGraphicsExtractor context, String label, Sort column, int x, int y) {
         String arrow = sort == column ? (descending ? " \u25bc" : " \u25b2") : "";
-        context.text(font, label + arrow, x, y, sort == column ? YELLOW : DARK);
+        context.text(font, label + arrow, x, y, sort == column ? YELLOW : WHITE);
     }
 
     /** Vanilla-style signal bars plus the number. */
@@ -579,49 +640,57 @@ public class ServerBrowserScreen extends Screen {
 
     private void drawPanel(GuiGraphicsExtractor context) {
         int right = panelX + panelW;
-        context.fill(panelX, tableTop, right, tableBottom, 0xA0000000);
-        context.text(font, "SERVER", panelX + 4, tableTop + 3, GOLD);
-        context.fill(panelX, tableTop + 13, right, tableTop + 14, 0xFF808080);
+        context.fill(panelX, panelTop, right, tableBottom, 0x90000000);
 
         Entry e = selected;
         if (e == null) {
-            text(context, "Select a server", panelX + 4, tableTop + 20, panelW - 8, GRAY);
+            context.centeredText(font, "Select a server", panelX + panelW / 2, panelTop + 40, GRAY);
             return;
         }
 
-        int limit = tableBottom - 28; // above the Join button
-        int x = panelX + 4, w = panelW - 8;
-        int y = tableTop + 18;
-        int size = height >= 300 ? 64 : 32;
+        int limit = tableBottom - 30; // above the Join button
+        int x = panelX + 6, w = panelW - 12;
+        int y = panelTop + 6;
+        int size = tableBottom - panelTop >= 300 ? 64 : 32;
         context.blit(RenderPipelines.GUI_TEXTURED, icon(e).textureLocation(), panelX + (panelW - size) / 2, y, 0f, 0f, size, size, size, size);
-        y += size + 4;
+        y += size + 6;
 
-        if (otherVersion(e)) {
-            context.centeredText(font, "OTHER VERSION", panelX + panelW / 2, y, RED);
-            y += 11;
-        }
         text(context, e.info.name, x, y, w, WHITE);
-        y += 11;
-        text(context, motd(e), x, y, w, failed(e) ? RED : GRAY);
-        y += 13;
+        y += 12;
+        List<FormattedCharSequence> description = motdLines(e, w);
+        for (int i = 0; i < Math.min(2, description.size()); i++) {
+            context.text(font, description.get(i), x, y, failed(e) ? RED : WHITE);
+            y += 10;
+        }
+        y += 3;
+
+        BrowserData data = BrowserData.get();
+        List<String> groups = new ArrayList<>();
+        if (e.saved != null) groups.add("Saved");
+        if (e.lan) groups.add("LAN");
+        if (data.favorites.contains(e.info.ip)) groups.add("Favorites");
+        if (data.recents.stream().anyMatch(r -> r.address().equals(e.info.ip))) groups.add("Recents");
+        ServerAddress address = ServerAddress.parseString(e.info.ip);
 
         String count = online(e) ? e.info.players.online() + "/" + e.info.players.max() : "-";
         String[] stats = {
                 "Players: " + count,
                 "Ping: " + (e.info.ping >= 0 ? e.info.ping + " ms" : "-"),
                 "Version: " + version(e),
-                e.lan ? "Found on: LAN" : e.saved != null ? "Found on: Server list" : "Found on: Recents"};
-        for (String line : stats) {
+                String.join(", ", groups),
+                address.getHost() + ":" + address.getPort()};
+        for (int i = 0; i < stats.length; i++) {
             if (y + 9 > limit) return;
-            text(context, line, x, y, w, GRAY);
+            text(context, stats[i], x, y, w, i == 2 && otherVersion(e) ? RED : GRAY);
             y += 10;
         }
 
         y += 4;
-        if (!online(e) || y + 19 > limit) return;
-        context.fill(panelX + 4, y - 3, right - 4, y - 2, 0xFF505050);
-        context.text(font, "PLAYERS", x, y, DARK);
-        y += 10;
+        if (!online(e) || y + 23 > limit) return;
+        context.fill(x, y, right - 6, y + 1, 0xFFFFFFFF);
+        y += 5;
+        context.text(font, "PLAYERS", x, y, WHITE);
+        y += 12;
         var sample = e.info.players.sample();
         if (sample.isEmpty()) {
             text(context, e.info.players.online() == 0 ? "Nobody is playing right now." : "Names are hidden.", x, y, w, GRAY);
@@ -629,7 +698,7 @@ public class ServerBrowserScreen extends Screen {
         }
         for (int i = 0; i < sample.size() && y + 9 <= limit; i++) {
             boolean lastLine = y + 19 > limit && i < sample.size() - 1;
-            text(context, lastLine ? "+" + (sample.size() - i) + " more" : sample.get(i).name(), x, y, w, WHITE);
+            text(context, lastLine ? "+" + (sample.size() - i) + " more" : sample.get(i).name(), x, y, w, GRAY);
             y += 10;
         }
     }
@@ -652,6 +721,6 @@ public class ServerBrowserScreen extends Screen {
     private void drawFooter(GuiGraphicsExtractor context) {
         long answered = entries.stream().filter(ServerBrowserScreen::online).count();
         String s = "[Enter] Join   [Esc] Back   [F] Favorite    " + answered + " of " + entries.size() + " answered";
-        text(context, s, MARGIN, height - 11, width - 2 * MARGIN, GRAY);
+        text(context, s, listX, height - 12, width - 2 * listX, GRAY);
     }
 }
