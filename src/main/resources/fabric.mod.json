@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "serverbrowser",
+  "version": "${version}",
+  "name": "Server Browser",
+  "description": "A vanilla-styled server browser with search, filters, favorites, recents and a details panel.",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.serverbrowser.ServerBrowserMod"] },
+  "depends": { "fabricloader": ">=0.19.5", "minecraft": "~26.3", "java": ">=25", "fabric-api": "*" }
+}
